@@ -1,0 +1,106 @@
+package glob
+
+import std.fs
+import std.text
+import vec
+
+// Returns the files below a folder whose paths match, in order. The paths
+// start at the folder and use strokes on every system. Folders that cannot
+// hold a match are not read. Links count as files and are not followed. The
+// error names a folder that cannot be read.
+fn Files(folder String, pattern Pattern) Result<vec.Vec<String>, String> {
+    search(folder, pattern, false)
+}
+
+// Returns the folders below a folder whose paths match, in order, as `Files`
+// does.
+fn Folders(folder String, pattern Pattern) Result<vec.Vec<String>, String> {
+    search(folder, pattern, true)
+}
+
+fn search(
+    folder String,
+    pattern Pattern,
+    isFolders bool
+) Result<vec.Vec<String>, String> {
+    var out = vec.New<String>()
+    var open = vec.New<String>()
+    open.Push("")
+    while true {
+        const start = open.Pop() else {
+            break
+        }
+        const names = namesIn(joined(folder, start)) else reason {
+            return .Err(reason)
+        }
+        names.Each(fn(at usize, name String) void capture(
+                &out,
+                &open,
+                folder,
+                start,
+                pattern,
+                isFolders
+            ) {
+                const path = start + name
+                const isFolder = isFolderAt(joined(folder, path))
+                if isFolder == isFolders && pattern.Matches(path) {
+                    out.Push(text.Copy(path))
+                }
+                if isFolder && pattern.mayStart(path + "/") {
+                    open.Push(path + "/")
+                }
+            })
+    }
+    out.Sort(text.Compare)
+    .Ok(out)
+}
+
+fn joined(folder String, path String) String {
+    if path == "" return text.Copy(folder)
+    if folder == "" || text.EndsWith(folder, "/") return folder + path
+    folder + "/" + path
+}
+
+fn isFolderAt(path String) bool {
+    const kind = fs.Kind(path) else {
+        return false
+    }
+    match kind {
+        Directory: true
+        _: false
+    }
+}
+
+fn namesIn(folder String) Result<vec.Vec<String>, String> {
+    var out = vec.New<String>()
+    var place = text.Copy(folder)
+    if folder == "" {
+        place = "."
+    }
+    var reader = match fs.OpenDir(place) {
+        Ok(known): known
+        Err(error): {
+            return .Err("cannot read the folder " + place)
+        }
+    }
+    while true {
+        const read = reader.Next() else error {
+            if isName(error) continue
+            return .Err("cannot read the folder " + place)
+        }
+        const name = read else {
+            break
+        }
+        out.Push($name)
+    }
+    .Ok(out)
+}
+
+// Tells whether only one name is wrong. No pattern can stand for such a name,
+// as it is no text.
+fn isName(error fs.Error) bool {
+    match error {
+        InvalidUtf8: true
+        _: false
+    }
+}

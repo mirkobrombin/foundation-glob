@@ -1,0 +1,221 @@
+package glob
+
+import std.concurrent
+import std.text
+import unicode
+import vec
+
+// A pattern for paths, ready to match any number of them.
+//
+// A question mark stands for one character and a star for any number of them,
+// but never for a stroke. Two stars that are a whole part of the path stand
+// for any number of folders. Brackets stand for one character out of a set
+// such as `[a-z_]`, or out of all others with `[!a-z_]`. Braces hold parts to
+// choose from, such as `{jpg,png}`. A backslash takes the special meaning
+// from what follows.
+@concurrent.Transferable()
+struct Pattern {
+    // Holds the pattern as it was written.
+    Source String
+    // Holds the steps of a machine, three numbers each.
+    steps vec.Words
+    // Holds the sets in brackets, each as pairs of first and last.
+    sets vec.Words
+
+    // Returns the same pattern again.
+    fn Copy(self) Pattern {
+        Pattern {
+            Source = text.Copy(self.Source)
+            steps = self.steps.Copy()
+            sets = self.sets.Copy()
+        }
+    }
+
+    // Tells whether the pattern stands for a whole path. The time is bounded
+    // by the length of the path times that of the pattern.
+    fn Matches(self, path String) bool {
+        const places = self.after(path)
+        self.isIn(places, self.steps.Len() / 3 - 1)
+    }
+
+    // Tells whether some path that starts so may match.
+    fn mayStart(self, start String) bool {
+        !self.after(start).IsEmpty()
+    }
+
+    // Returns the steps where the machine may be after some text.
+    fn after(self, path String) vec.Words {
+        var marks = vec.NewWords()
+        marks.Resize(self.steps.Len() / 3, 0)
+        var places = vec.NewWords()
+        self.enter(&places, &marks, 0, 1)
+        var at u64 = 0
+        var turn u64 = 1
+        const size = text.ByteLen(path)
+        while at < size && !places.IsEmpty() {
+            const code = unicode.CodeAt(path, at)
+            at += code.Size
+            turn += 1
+            var next = vec.NewWords()
+            var index usize = 0
+            while index < places.Len() {
+                const place = places.At(index)
+                index += 1
+                if !self.accepts(usize.From(place), code.Value) continue
+                self.enter(&next, &marks, place + 1, turn)
+            }
+            places = next
+        }
+        places
+    }
+
+    // Goes to a step and to all that can be reached from it for free.
+    fn enter(
+        self,
+        &places vec.Words,
+        &marks vec.Words,
+        start u64,
+        turn u64
+    ) void {
+        var open = vec.NewWords()
+        open.Push(start)
+        while true {
+            const place = open.Pop() else {
+                break
+            }
+            const index = usize.From(place)
+            if marks.At(index) == turn continue
+            marks.Set(index, turn)
+            const kind = self.steps.At(index * 3)
+            if kind == stepSplit() {
+                open.Push(self.steps.At(index * 3 + 2))
+                open.Push(self.steps.At(index * 3 + 1))
+                continue
+            }
+            places.Push(place)
+        }
+    }
+
+    fn accepts(self, place usize, code u64) bool {
+        const kind = self.steps.At(place * 3)
+        const value = self.steps.At(place * 3 + 1)
+        if kind == stepCode() return code == value
+        if kind == stepAny() return true
+        if kind == stepEnd() || code == 47 return false
+        if kind == stepPart() return true
+        const isIn = self.holds(value, self.steps.At(place * 3 + 2), code)
+        isIn == (kind == stepSet())
+    }
+
+    fn holds(self, start u64, end u64, code u64) bool {
+        var at = usize.From(start)
+        const last = usize.From(end)
+        while at < last {
+            if code >= self.sets.At(at) && code <= self.sets.At(at + 1) {
+                return true
+            }
+            at += 2
+        }
+        false
+    }
+
+    fn isIn(self, places vec.Words, place usize) bool {
+        var at usize = 0
+        while at < places.Len() {
+            if places.At(at) == u64.From(place) return true
+            at += 1
+        }
+        false
+    }
+}
+
+// The kinds of steps. The first one takes the character that it holds.
+@total
+fn stepCode() u64 {
+    0
+}
+
+// Takes any character.
+@total
+fn stepAny() u64 {
+    1
+}
+
+// Takes any character but a stroke.
+@total
+fn stepPart() u64 {
+    2
+}
+
+// Takes a character of a set.
+@total
+fn stepSet() u64 {
+    3
+}
+
+// Takes a character that is not in a set.
+@total
+fn stepOthers() u64 {
+    4
+}
+
+// Takes nothing and goes on at both places that it holds.
+@total
+fn stepSplit() u64 {
+    5
+}
+
+// Takes nothing, for the pattern is over.
+@total
+fn stepEnd() u64 {
+    6
+}
+
+// Tells whether a pattern stands for a path. Use `Parse` for one that is
+// needed more than once. A pattern with a mistake stands for nothing.
+fn Matches(pattern String, path String) bool {
+    const known = Parse(pattern) else {
+        return false
+    }
+    known.Matches(path)
+}
+
+// Puts backslashes before all that has a special meaning, so that the pattern
+// stands for the text itself.
+fn Escape(value String) String {
+    var out = ""
+    var start u64 = 0
+    var at u64 = 0
+    const size = text.ByteLen(value)
+    while at < size {
+        const code = unicode.CodeAt(value, at)
+        if isSpecial(code.Value) {
+            out = out + slice(value, start, at) + "\\"
+            start = at
+        }
+        at += code.Size
+    }
+    out + slice(value, start, size)
+}
+
+// Tells whether a character is a star, a question mark, a comma, a bracket, a
+// backslash or a brace.
+@total
+fn isSpecial(code u64) bool
+ensures !result || (code >= 42 && code <= 125)
+{
+    if code == 42 return true
+    if code == 44 return true
+    if code == 63 return true
+    if code >= 91 && code <= 93 return true
+    if code == 123 return true
+    if code == 125 return true
+    false
+}
+
+fn slice(value String, start u64, end u64) String {
+    const out = text.Slice(value, start, end) else {
+        panic("a place within a character")
+    }
+    out
+}

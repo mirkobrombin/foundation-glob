@@ -1,0 +1,252 @@
+package glob
+
+import std.text
+import unicode
+import vec
+
+// Reads a pattern. The error tells what is wrong with it.
+fn Parse(pattern String) Result<Pattern, String> {
+    var from = reader {
+        source = text.Copy(pattern)
+        at = 0
+        depth = 0
+        steps = vec.NewWords()
+        sets = vec.NewWords()
+        fault = ""
+    }
+    from.sequence()
+    if from.fault == "" && from.at < text.ByteLen(pattern) {
+        from.fault = "a brace is closed that was not opened"
+    }
+    if from.fault != "" return .Err(text.Copy(from.fault))
+    from.put(stepEnd(), 0, 0)
+    .Ok(Pattern {
+        Source = text.Copy(pattern)
+        steps = from.steps.Copy()
+        sets = from.sets.Copy()
+    })
+}
+
+// Turns a pattern into steps.
+struct reader {
+    source String
+    at u64
+    // Counts the braces that are open.
+    depth u64
+    steps vec.Words
+    sets vec.Words
+    fault String
+
+    // Returns the character here, or zero with no size at the end.
+    fn peek(self) unicode.Code {
+        unicode.CodeAt(self.source, self.at)
+    }
+
+    fn next(&self) unicode.Code {
+        const out = self.peek()
+        self.at += out.Size
+        out
+    }
+
+    // Skips a character when it is here.
+    fn take(&self, code u64) bool {
+        const here = self.peek()
+        if here.Size == 0 || here.Value != code return false
+        self.at += here.Size
+        true
+    }
+
+    fn count(self) u64 {
+        u64.From(self.steps.Len() / 3)
+    }
+
+    fn put(&self, kind u64, left u64, right u64) void {
+        self.steps.Push(kind)
+        self.steps.Push(left)
+        self.steps.Push(right)
+    }
+
+    // Reads up to the end, or to what ends a part within braces.
+    fn sequence(&self) void {
+        while self.fault == "" {
+            const here = self.peek()
+            if here.Size == 0 || here.Value == 125 return
+            if here.Value == 44 && self.depth > 0 return
+            self.one()
+        }
+    }
+
+    fn one(&self) void {
+        const code = self.next().Value
+        if code == 42 {
+            self.star()
+            return
+        }
+        if code == 63 {
+            self.put(stepPart(), 0, 0)
+            return
+        }
+        if code == 91 {
+            self.set()
+            return
+        }
+        if code == 123 {
+            self.choice()
+            return
+        }
+        self.plain(code)
+    }
+
+    fn plain(&self, code u64) void {
+        if code != 92 {
+            self.put(stepCode(), code, 0)
+            return
+        }
+        const quoted = self.next()
+        if quoted.Size == 0 {
+            self.fault = "nothing follows the last backslash"
+            return
+        }
+        self.put(stepCode(), quoted.Value, 0)
+    }
+
+    // Repeats a step any number of times, or not at all.
+    fn repeat(&self, kind u64) void {
+        const start = self.count()
+        self.put(stepSplit(), start + 1, start + 3)
+        self.put(kind, 0, 0)
+        self.put(stepSplit(), start + 1, start + 3)
+    }
+
+    fn star(&self) void {
+        const isFirst = self.isStart(self.at - 1)
+        var isDouble = false
+        while self.take(42) {
+            isDouble = true
+        }
+        if !isDouble || !isFirst || !self.isPartEnd() {
+            self.repeat(stepPart())
+            return
+        }
+        if !self.take(47) {
+            self.repeat(stepAny())
+            return
+        }
+        // Either nothing, or anything that ends with a stroke.
+        const start = self.count()
+        self.put(stepSplit(), start + 1, start + 5)
+        self.repeat(stepAny())
+        self.put(stepCode(), 47, 0)
+    }
+
+    // Tells whether a part of the path starts at a place of the pattern.
+    fn isStart(self, place u64) bool {
+        if place == 0 return true
+        const code = unicode.CodeAt(self.source, place - 1).Value
+        if code == 47 return true
+        const isOpen = code == 123 || code == 44
+        if self.depth == 0 || !isOpen return false
+        // One after a backslash is a character like others.
+        place < 2 || !self.isQuoted(place - 1)
+    }
+
+    // Tells whether an odd number of backslashes stands before a place.
+    fn isQuoted(self, place u64) bool {
+        var at = place
+        while at > 0 && unicode.CodeAt(self.source, at - 1).Value == 92 {
+            at -= 1
+        }
+        (place - at) % 2 == 1
+    }
+
+    fn isPartEnd(self) bool {
+        const here = self.peek()
+        if here.Size == 0 || here.Value == 47 return true
+        self.depth > 0 && (here.Value == 44 || here.Value == 125)
+    }
+
+    fn set(&self) void {
+        var kind = stepSet()
+        if self.take(33) || self.take(94) {
+            kind = stepOthers()
+        }
+        const start = u64.From(self.sets.Len())
+        var isFirst = true
+        while isFirst || !self.take(93) {
+            isFirst = false
+            self.range()
+            if self.fault != "" return
+        }
+        self.put(kind, start, u64.From(self.sets.Len()))
+    }
+
+    // Reads one character of a set, or two with a line between them.
+    fn range(&self) void {
+        const first = self.member()
+        var last = first
+        const before = self.at
+        if self.take(45) {
+            if self.peek().Value == 93 {
+                self.at = before
+            } else {
+                last = self.member()
+            }
+        }
+        if self.fault == "" && last < first {
+            self.fault = "a range in brackets goes backwards"
+        }
+        self.sets.Push(first)
+        self.sets.Push(last)
+    }
+
+    fn member(&self) u64 {
+        var code = self.next()
+        if code.Size > 0 && code.Value == 92 {
+            code = self.next()
+        }
+        if code.Size == 0 {
+            self.fault = "a bracket is not closed"
+        }
+        code.Value
+    }
+
+    // Reads parts to choose from. Before each but the last one stands a step
+    // that also goes to the next, and after it one that goes to the end.
+    fn choice(&self) void {
+        if self.depth >= 32 {
+            self.fault = "the braces are too deep"
+            return
+        }
+        self.depth += 1
+        var ends = vec.NewWords()
+        var isLast = false
+        while !isLast && self.fault == "" {
+            const start = self.count()
+            self.put(stepSplit(), start + 1, start + 1)
+            self.sequence()
+            if self.take(44) {
+                ends.Push(self.count())
+                self.put(stepSplit(), 0, 0)
+                self.steps.Set(usize.From(start * 3 + 2), self.count())
+                continue
+            }
+            isLast = true
+            if !self.take(125) && self.fault == "" {
+                self.fault = "a brace is not closed"
+            }
+        }
+        self.depth -= 1
+        self.join(ends)
+    }
+
+    fn join(&self, ends vec.Words) void {
+        const end = self.count()
+        var at usize = 0
+        while at < ends.Len() {
+            const place = usize.From(ends.At(at) * 3)
+            self.steps.Set(place + 1, end)
+            self.steps.Set(place + 2, end)
+            at += 1
+        }
+    }
+}

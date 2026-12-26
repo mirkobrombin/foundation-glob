@@ -1,0 +1,198 @@
+package glob
+
+import std.fs
+import std.text
+import vec
+
+fn parsed(pattern String) Pattern {
+    const out = Parse(pattern) else reason {
+        panic(pattern + ": " + reason)
+    }
+    out
+}
+
+fn repeated(piece String, count i32) String {
+    var out = ""
+    var turn = 0
+    while turn < count {
+        out = out + piece
+        turn += 1
+    }
+    out
+}
+
+fn faultOf(pattern String) String {
+    const out = Parse(pattern) else reason {
+        return reason
+    }
+    discard out
+    ""
+}
+
+fn fieldsOf(line String) vec.Vec<String> {
+    var out = vec.New<String>()
+    var rest = text.Copy(line)
+    while true {
+        const tab = text.Find(rest, "\t") else {
+            break
+        }
+        out.Push(slice(rest, 0, tab))
+        rest = slice(rest, tab + 1, text.ByteLen(rest))
+    }
+    out.Push($rest)
+    out
+}
+
+test "paths match as in the reference" {
+    const all = fs.ReadTextSync("testdata/vectors.txt", 1000000) else {
+        panic("no vectors")
+    }
+    var rest = all
+    var count = 0
+    while true {
+        const end = text.Find(rest, "\n") else {
+            break
+        }
+        const fields = fieldsOf(slice(rest, 0, end))
+        rest = slice(rest, end + 1, text.ByteLen(rest))
+        const source = fields.At(0, text.Copy) else {
+            panic("an empty line")
+        }
+        const pattern = parsed(source)
+        var at usize = 1
+        while at < fields.Len() {
+            const field = fields.At(at, text.Copy) else {
+                break
+            }
+            at += 1
+            const path = slice(field, 1, text.ByteLen(field))
+            if pattern.Matches(path) != text.StartsWith(field, "+") {
+                panic(source + " and " + field)
+            }
+            count += 1
+        }
+    }
+    expect(count > 3000)
+}
+
+test "sets, braces and backslashes work" {
+    expect(Matches("*.{jpg,png}", "a.png") && !Matches("*.{jpg,png}", "a.gif"))
+    expect(Matches("a{,.old}", "a") && Matches("a{,.old}", "a.old"))
+    expect(Matches("{a,b{c,d}}e", "bde") && !Matches("{a,b{c,d}}e", "be"))
+    expect(Matches("[]-]", "-") && Matches("[]-]", "]"))
+    expect(Matches("[\\]a]", "]") && Matches("[^a]", "b"))
+    expect(!Matches("a[!b]c", "a/c") && !Matches("a[+-0]c", "a/c"))
+    expect(Matches("a,b", "a,b") && Matches("\\{a\\}", "{a}"))
+    expect(Matches("?[à-ü]", "éè") && !Matches("??", "é"))
+    expect(Matches("", "") && !Matches("", "a"))
+}
+
+test "two stars stand for folders" {
+    expect(Matches("a/**/b", "a/b") && Matches("a/**/b", "a/x/y/b"))
+    expect(!Matches("a/**/b", "a/xb") && !Matches("a/**", "a"))
+    expect(Matches("a/**", "a/b/c") && Matches("**", "a/b"))
+    expect(Matches("{**/,}a", "x/y/a") && Matches("{x,**}/a", "p/q/a"))
+    expect(!Matches("a**", "ab/c") && !Matches("\\,**", ",a/b"))
+    expect(!Matches("{a\\,**,b}", "a,x/y"))
+}
+
+test "mistakes are told" {
+    expect(faultOf("[a") == "a bracket is not closed")
+    expect(faultOf("[") == "a bracket is not closed")
+    expect(faultOf("[a-") == "a bracket is not closed")
+    expect(faultOf("[b-a]") == "a range in brackets goes backwards")
+    expect(faultOf("{a,b") == "a brace is not closed")
+    expect(faultOf("{a,{b}") == "a brace is not closed")
+    expect(faultOf("a}") == "a brace is closed that was not opened")
+    expect(faultOf("a\\") == "nothing follows the last backslash")
+    expect(faultOf(repeated("{", 40)) == "the braces are too deep")
+    expect(!Matches("[a", "[a"))
+}
+
+test "a text stands for itself once escaped" {
+    const odd = "a*b?[c]{d,e}\\é!"
+    expect(Matches(Escape(odd), odd))
+    expect(Escape("é*") == "é\\*")
+}
+
+test "hard patterns take no long time" {
+    const pattern = parsed(repeated("*a", 30) + "b")
+    expect(!pattern.Matches(repeated("a", 2000)))
+    const nested = parsed(repeated("{*,**/", 20) + "a" +
+        repeated("}", 20) + "b")
+    expect(!nested.Matches(repeated("a/", 500)))
+}
+
+test "a set decides with its last pattern" {
+    var some = NewSet()
+    expect(!some.Matches("a.fn"))
+    for pattern in ["**/*.fn", "!tests/**", "tests/keep.fn"] {
+        const added = some.Add(pattern)
+        added else reason {
+            panic(reason)
+        }
+    }
+    expect(some.Matches("src/a.fn") && !some.Matches("src/a.c"))
+    expect(!some.Matches("tests/a.fn") && some.Matches("tests/keep.fn"))
+    match some.Add("![") {
+        Ok: panic("a mistake was not seen")
+        Err(reason): expect(reason == "a bracket is not closed")
+    }
+}
+
+fn write(path String) void {
+    match fs.WriteTextAtomic(path, "x", 10) {
+        Ok: {}
+        Err(error): panic("cannot write " + path)
+    }
+}
+
+fn make(path String) void {
+    const made = fs.CreateDirectory(path)
+    made else {
+        panic("cannot make " + path)
+    }
+}
+
+fn lined($found Result<vec.Vec<String>, String>) String {
+    const some = found else reason {
+        return reason
+    }
+    var out = ""
+    some.Each(fn(at usize, one String) void capture(&out) {
+        out = out + one + ";"
+    })
+    out
+}
+
+test "files are found" {
+    const root = fs.CreateTempDirectory(".", "glob") else {
+        panic("no folder")
+    }
+    for path in ["/b", "/b/c", "/é", "/none"] {
+        make(root + path)
+    }
+    for path in ["/z.fn", "/b/a.fn", "/b/c/d.fn", "/b/c/e.txt", "/é/.f.fn"] {
+        write(root + path)
+    }
+    expect(lined($Files(root, parsed("**/*.fn"))) ==
+        "b/a.fn;b/c/d.fn;z.fn;é/.f.fn;")
+    expect(lined($Files(root + "/", parsed("b/*"))) == "b/a.fn;")
+    expect(lined($Files(root, parsed("{b/c,é}/*"))) ==
+        "b/c/d.fn;b/c/e.txt;é/.f.fn;")
+    expect(lined($Folders(root, parsed("**"))) == "b;b/c;none;é;")
+    expect(lined($Files(root + "/no", parsed("*"))) ==
+        "cannot read the folder " + root + "/no")
+    for path in ["/z.fn", "/b/a.fn", "/b/c/d.fn", "/b/c/e.txt", "/é/.f.fn"] {
+        const gone = fs.RemoveFile(root + path)
+        gone else {
+            panic("cannot remove " + path)
+        }
+    }
+    for path in ["/none", "/é", "/b/c", "/b", ""] {
+        const gone = fs.RemoveEmptyDirectory(root + path)
+        gone else {
+            panic("cannot remove " + path)
+        }
+    }
+}

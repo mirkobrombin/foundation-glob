@@ -1,0 +1,48 @@
+package glob
+
+import std.concurrent
+import std.text
+import vec
+
+// Several patterns that choose paths together.
+@concurrent.Transferable()
+struct Set {
+    patterns vec.Vec<Pattern>
+    // Tells for each pattern whether it takes paths out.
+    takes vec.Words
+
+    // Adds a pattern. One that starts with an exclamation mark takes paths out
+    // that those before it let in. The error tells what is wrong with it.
+    fn Add(&self, pattern String) Result<void, String> {
+        const isOut = text.StartsWith(pattern, "!")
+        const size = text.ByteLen(pattern)
+        const rest = slice(pattern, 1 if isOut else 0, size)
+        const known = Parse(rest) else reason {
+            return .Err(reason)
+        }
+        self.patterns.Push($known)
+        self.takes.Push(1 if isOut else 0)
+        .Ok
+    }
+
+    // Tells whether the last pattern that stands for the path lets it in.
+    fn Matches(self, path String) bool {
+        var at = self.patterns.Len()
+        while at > 0 {
+            at -= 1
+            var isHit = false
+            const isThere = self.patterns.Visit(at, fn(
+                    one Pattern
+                ) void capture(&isHit, path) {
+                    isHit = one.Matches(path)
+                })
+            if isThere && isHit return self.takes.At(at) == 0
+        }
+        false
+    }
+}
+
+// Returns a set that lets nothing in.
+fn NewSet() Set {
+    Set { patterns = vec.New<Pattern>() takes = vec.NewWords() }
+}
